@@ -1,10 +1,10 @@
 <?php
 
 use App\Enums\TemplateStatus;
+use App\Integrations\Kapso\Kapso;
 use App\Models\Template;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schedule;
 
@@ -14,58 +14,34 @@ Artisan::command('inspire', function () {
 
 Schedule::command('messages:send-due')->everyMinute();
 
-Schedule::call(function () {
-
-    $templates = Template::all();
+// Una sola richiesta per tutti i template: Meta accetta di base 200 chiamate all'ora per account.
+Schedule::call(function (Kapso $kapso): void {
+    $templates = Template::whereNotNull('external_id')->get();
 
     if ($templates->isEmpty()) {
         return;
     }
 
-    $baseUrl = rtrim((string) config('kapso.base_url'), '/');
+    try {
+        $remoteTemplates = collect($kapso->templates())->keyBy('id');
+    } catch (Throwable $e) {
+        report($e);
 
-    $endPoint = config('kapso.business_id') . '/message_templates';
+        return;
+    }
 
     foreach ($templates as $template) {
+        $remoteStatus = $remoteTemplates->get($template->external_id)['status'] ?? null;
 
-        // Se il template non ha un external_id, saltalo.
-        // Se non ha external_id vuol dire che non è stato ancora creato sul server esterno di Kapso.
-        if ($template->external_id === null) {
+        if ($remoteStatus === null) {
             continue;
         }
 
-        try {
-            $response = Http::withHeaders([
-                'X-API-Key' => (string) config('kapso.api_key'),
-            ])
-                ->acceptJson()
-                ->asJson()
-                ->connectTimeout(5)
-                ->timeout((int) config('kapso.timeout', 15))
-                ->get($baseUrl . '/' . $endPoint . '/' . $template->external_id);
+        $newStatus = TemplateStatus::fromMeta($remoteStatus);
 
-            if (! $response->successful()) {
-                report(new Exception('Failed to fetch template with external_id: ' . $template->external_id));
-
-                continue;
-            }
-
-            $data = $response->json();
-
-            if (! isset($data['status'])) {
-                continue;
-            }
-
-            $newStatus = TemplateStatus::fromMeta($data['status']);
-
-            if ($newStatus !== $template->status) {
-                $template->status = $newStatus;
-                $template->save();
-                Log::info('Template con external_id: ' . $template->external_id . ' aggiornato con nuovo status: ' . $template->status->value);
-            }
-        } catch (Throwable $e) {
-            report($e);
-            Log::error('Errore durante il fetch del template con external_id: ' . $template->external_id, ['exception' => $e]);
+        if ($newStatus !== $template->status) {
+            $template->update(['status' => $newStatus]);
+            Log::info('Template con external_id: '.$template->external_id.' aggiornato con nuovo status: '.$newStatus->value);
         }
     }
-})->everyMinute();
+})->everyFiveMinutes();

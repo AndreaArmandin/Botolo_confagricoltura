@@ -154,7 +154,7 @@ class Kapso
             throw new KapsoException('KAPSO_BUSINESS_ID non configurato: senza non si possono leggere i template.');
         }
 
-        $response = $this->request()->get("{$businessId}/message_templates", ['limit' => 200]);
+        $response = $this->request()->get("{$businessId}/message_templates", ['limit' => 100]);
 
         if ($response->failed()) {
             throw KapsoException::fromResponse($response);
