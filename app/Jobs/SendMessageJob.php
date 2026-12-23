@@ -62,6 +62,11 @@ class SendMessageJob implements ShouldQueue
                     templateName: $this->message->template->name,
                     language: $this->message->template->language,
                     parameters: $this->message->parameters ?? [],
+                    mediaPath: $this->message->media_path,
+                    mediaUrl: $this->message->media_url,
+                    mediaType: $this->message->media_type,
+                    mediaFilename: $this->message->media_filename,
+                    buttonComponents: $this->message->template->buttonComponentsForSend($this->message->button_parameters ?? []),
                 );
             }
         } catch (KapsoException $e) {

@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Enums\TemplateCategory;
+use App\Enums\TemplateHeaderFormat;
 use App\Enums\TemplateStatus;
 use App\Integrations\Kapso\Kapso;
 use App\Integrations\Kapso\KapsoException;
@@ -35,6 +36,8 @@ class SyncKapsoTemplates extends Command
             $templateData = [
                 'body' => $this->bodyOf($row),
                 'category' => $this->categoryOf($row),
+                'header_format' => $this->headerFormatOf($row),
+                'buttons' => $this->buttonsOf($row),
                 'status' => TemplateStatus::fromMeta($row['status'] ?? null),
                 'external_id' => $row['id'] ?? null,
             ];
@@ -92,6 +95,65 @@ class SyncKapsoTemplates extends Command
     {
         return TemplateCategory::tryFrom(strtolower((string) ($row['category'] ?? '')))
             ?? TemplateCategory::Utility;
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     */
+    protected function headerFormatOf(array $row): ?TemplateHeaderFormat
+    {
+        foreach ($row['components'] ?? [] as $component) {
+            if (strtoupper((string) ($component['type'] ?? '')) !== 'HEADER') {
+                continue;
+            }
+
+            return TemplateHeaderFormat::tryFrom(strtoupper((string) ($component['format'] ?? '')));
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     * @return array<int, array<string, string>>
+     */
+    protected function buttonsOf(array $row): array
+    {
+        foreach ($row['components'] ?? [] as $component) {
+            if (strtoupper((string) ($component['type'] ?? '')) !== 'BUTTONS') {
+                continue;
+            }
+
+            $buttons = [];
+
+            foreach ($component['buttons'] ?? [] as $button) {
+                $type = strtoupper((string) ($button['type'] ?? ''));
+                $text = (string) ($button['text'] ?? '');
+
+                if ($text === '' || ! in_array($type, ['QUICK_REPLY', 'PHONE_NUMBER', 'URL'], true)) {
+                    continue;
+                }
+
+                $normalized = ['type' => $type, 'text' => $text];
+
+                if ($type === 'PHONE_NUMBER') {
+                    $normalized['phone_number'] = (string) ($button['phone_number'] ?? '');
+                } elseif ($type === 'URL') {
+                    $normalized['url'] = (string) ($button['url'] ?? '');
+                    $example = $button['example'][0] ?? null;
+
+                    if (is_string($example)) {
+                        $normalized['url_example'] = $example;
+                    }
+                }
+
+                $buttons[] = $normalized;
+            }
+
+            return $buttons;
+        }
+
+        return [];
     }
 
     /**

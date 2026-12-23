@@ -14,3 +14,11 @@ test('authenticated users can visit the dashboard', function () {
     $response = $this->get(route('dashboard'));
     $response->assertOk();
 });
+
+test('users with unverified email can visit protected pages', function () {
+    $user = User::factory()->unverified()->create();
+    $this->actingAs($user);
+
+    $this->get(route('dashboard'))->assertOk();
+    $this->get(route('appearance.edit'))->assertOk();
+});

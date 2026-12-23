@@ -56,8 +56,16 @@ class Contact extends Model
      *
      * @param  array<int, string>  $values  I valori scritti nella modale, uno per buco.
      */
-    public function prepareMessage(Template $template, array $values, ?CarbonInterface $scheduledAt = null): ?Message
-    {
+    public function prepareMessage(
+        Template $template,
+        array $values,
+        ?CarbonInterface $scheduledAt = null,
+        ?string $headerMediaPath = null,
+        ?string $headerMediaUrl = null,
+        ?string $headerMediaType = null,
+        ?string $headerMediaFilename = null,
+        array $buttonParameters = [],
+    ): ?Message {
         $to = $this->whatsAppNumber();
 
         if ($to === null) {
@@ -74,9 +82,14 @@ class Contact extends Model
 
         return $this->messages()->create([
             'template_id' => $template->getKey(),
+            'media_path' => $headerMediaPath,
+            'media_url' => $headerMediaUrl,
+            'media_type' => $headerMediaPath === null && $headerMediaUrl === null ? null : $headerMediaType,
+            'media_filename' => $headerMediaFilename,
             'to' => $to,
             'body' => $template->render($parameters),
             'parameters' => $parameters,
+            'button_parameters' => $buttonParameters,
             'scheduled_at' => $scheduledAt,
             'status' => $scheduledAt === null
                 ? MessageStatus::Queued

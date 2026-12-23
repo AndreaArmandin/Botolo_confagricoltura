@@ -2,9 +2,11 @@
 
 namespace App\Integrations\Kapso;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
+use Throwable;
 
 class Kapso
 {
@@ -68,6 +70,52 @@ class Kapso
         return $id;
     }
 
+    /**
+     * Carica su Kapso il file di esempio richiesto da Meta per approvare un header multimediale.
+     *
+     * @throws KapsoException
+     */
+    /**
+     * @return array{handle: string, mime_type: string|null}
+     *
+     * @throws KapsoException
+     */
+    public function uploadTemplateHeaderHandle(string $sourceUrl): array
+    {
+        if (blank($this->phoneId)) {
+            throw new KapsoException('KAPSO_PHONE_ID non configurato: serve per caricare il file di esempio dell’header.');
+        }
+
+        try {
+            $response = $this->platformRequest()->post('whatsapp/media', [
+                'media_ingest' => [
+                    'phone_number_id' => $this->phoneId,
+                    'source' => $sourceUrl,
+                    'delivery' => 'meta_resumable_asset',
+                ],
+            ]);
+        } catch (ConnectionException $exception) {
+            throw new KapsoException('Connessione a Kapso non riuscita durante il caricamento del file header.', previous: $exception);
+        }
+
+        if ($response->failed()) {
+            throw KapsoException::fromResponse($response);
+        }
+
+        $handle = $response->json('data.target.handle');
+
+        if (! is_string($handle) || blank($handle)) {
+            throw new KapsoException('Kapso non ha restituito il riferimento del file header.');
+        }
+
+        $mimeType = $response->json('data.resource.mime_type');
+
+        return [
+            'handle' => $handle,
+            'mime_type' => is_string($mimeType) ? $mimeType : null,
+        ];
+    }
+
     public function sendDocument(string $to, string $mediaId, string $caption, string $filename): string
     {
         $document = ['id' => $mediaId];
@@ -113,21 +161,78 @@ class Kapso
      *
      * @throws KapsoException
      */
-    public function sendTemplate(string $to, string $templateName, string $language = 'it', array $parameters = []): string
-    {
+    public function sendTemplate(
+        string $to,
+        string $templateName,
+        string $language = 'it',
+        array $parameters = [],
+        ?string $mediaPath = null,
+        ?string $mediaUrl = null,
+        ?string $mediaType = null,
+        ?string $mediaFilename = null,
+        array $buttonComponents = [],
+    ): string {
         $template = [
             'name' => $templateName,
             'language' => ['code' => $language],
         ];
 
+        $components = [];
+
+        if (filled($mediaPath) || filled($mediaUrl)) {
+            $type = strtolower((string) $mediaType);
+
+            if (! in_array($type, ['image', 'video', 'document'], true)) {
+                throw new KapsoException('Il template richiede un header immagine, video o documento valido.');
+            }
+
+            if (filled($mediaPath)) {
+                $disk = Storage::disk('local');
+
+                if (! $disk->exists($mediaPath)) {
+                    throw new KapsoException('Il file header del template non è più disponibile.');
+                }
+
+                try {
+                    $mediaUrl = $disk->temporaryUrl($mediaPath, now()->addMinutes(15));
+                } catch (Throwable $exception) {
+                    throw new KapsoException('Non è stato possibile preparare il link sicuro per il file header.', previous: $exception);
+                }
+            }
+
+            if (! is_string($mediaUrl) || filter_var($mediaUrl, FILTER_VALIDATE_URL) === false || ! str_starts_with(strtolower($mediaUrl), 'https://')) {
+                throw new KapsoException('Il link del file header deve essere un URL HTTPS accessibile senza login.');
+            }
+
+            $media = ['link' => $mediaUrl];
+
+            if ($type === 'document' && filled($mediaFilename)) {
+                $media['filename'] = $mediaFilename;
+            }
+
+            $components[] = [
+                'type' => 'header',
+                'parameters' => [[
+                    'type' => $type,
+                    $type => $media,
+                ]],
+            ];
+        }
+
         if (filled($parameters)) {
-            $template['components'] = [[
+            $components[] = [
                 'type' => 'body',
                 'parameters' => array_map(
                     fn (string $value): array => ['type' => 'text', 'text' => $value],
                     array_values($parameters),
                 ),
-            ]];
+            ];
+        }
+
+        array_push($components, ...$buttonComponents);
+
+        if ($components !== []) {
+            $template['components'] = $components;
         }
 
         return $this->send([
@@ -191,6 +296,23 @@ class Kapso
             ->withHeader('X-API-Key', (string) config('kapso.api_key'))
             ->acceptJson()
             ->asJson()
+            ->timeout((int) config('kapso.timeout'));
+    }
+
+    protected function platformRequest(): PendingRequest
+    {
+        $url = parse_url((string) config('kapso.base_url'));
+        $origin = ($url['scheme'] ?? 'https').'://'.($url['host'] ?? 'api.kapso.ai');
+
+        if (isset($url['port'])) {
+            $origin .= ':'.$url['port'];
+        }
+
+        return Http::baseUrl(rtrim($origin, '/').'/platform/v1/')
+            ->withHeader('X-API-Key', (string) config('kapso.api_key'))
+            ->acceptJson()
+            ->asJson()
+            ->connectTimeout(5)
             ->timeout((int) config('kapso.timeout'));
     }
 }

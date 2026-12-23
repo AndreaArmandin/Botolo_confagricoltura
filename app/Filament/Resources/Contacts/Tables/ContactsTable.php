@@ -2,6 +2,7 @@
 
 namespace App\Filament\Resources\Contacts\Tables;
 
+use App\Enums\TemplateHeaderFormat;
 use App\Integrations\Kapso\Kapso;
 use App\Integrations\Kapso\KapsoException;
 use App\Jobs\SendMessageJob;
@@ -98,12 +99,71 @@ class ContactsTable
                             ->visible(fn (Get $get): bool => $get('message_content_type') === 'template')
                             ->helperText('Solo i template approvati da Meta possono partire.'),
 
+                        Select::make('template_header_source')
+                            ->label('Origine del file header')
+                            ->options([
+                                'file' => 'Carica dal computer',
+                                'url' => 'Inserisci URL HTTPS',
+                            ])
+                            ->default('file')
+                            ->live()
+                            ->visible(fn (Get $get): bool => $get('message_content_type') === 'template' && static::selectedTemplate($get)?->header_format !== null),
+
+                        FileUpload::make('template_header_media_path')
+                            ->key(fn (Get $get): string => 'send-template-header-'.($get('template_id') ?: 'none'))
+                            ->label('File header per questo invio')
+                            ->acceptedFileTypes(fn (Get $get): array => static::selectedTemplate($get)?->header_format?->acceptedMimeTypes() ?? [])
+                            ->maxSize(fn (Get $get): int => static::selectedTemplate($get)?->header_format?->maxSizeKilobytes() ?? 102_400)
+                            ->disk('local')
+                            ->directory('template-header-overrides')
+                            ->storeFileNamesIn('template_header_media_name')
+                            ->visibility('private')
+                            ->deleteUploadedFileUsing(fn (string $file): bool => Storage::disk('local')->delete($file))
+                            ->visible(fn (Get $get): bool => $get('message_content_type') === 'template'
+                                && static::selectedTemplate($get)?->header_format !== null
+                                && $get('template_header_source') !== 'url')
+                            ->required(fn (Get $get): bool => $get('message_content_type') === 'template'
+                                && static::selectedTemplate($get)?->header_format !== null
+                                && $get('template_header_source') !== 'url'
+                                && blank(static::selectedTemplate($get)?->header_send_media_path)
+                                && blank(static::selectedTemplate($get)?->header_media_path)
+                                && blank(static::selectedTemplate($get)?->header_send_media_url)
+                                && blank(static::selectedTemplate($get)?->header_media_url))
+                            ->helperText(fn (Get $get): string => filled(static::selectedTemplate($get)?->header_send_media_path)
+                                || filled(static::selectedTemplate($get)?->header_media_path)
+                                || filled(static::selectedTemplate($get)?->header_send_media_url)
+                                || filled(static::selectedTemplate($get)?->header_media_url)
+                                ? 'Facoltativo: se lo lasci vuoto viene usato il file predefinito del template. In locale, per file caricati serve un tunnel HTTPS pubblico e APP_URL configurato sul tunnel.'
+                                : 'Questo template richiede un file header per l’invio. In locale, per file caricati serve un tunnel HTTPS pubblico e APP_URL configurato sul tunnel.'),
+
+                        TextInput::make('template_header_media_url')
+                            ->label('URL pubblico del file header')
+                            ->url()
+                            ->rule('regex:/^https:\/\//i')
+                            ->maxLength(2048)
+                            ->required(fn (Get $get): bool => $get('message_content_type') === 'template'
+                                && static::selectedTemplate($get)?->header_format !== null
+                                && $get('template_header_source') === 'url')
+                            ->visible(fn (Get $get): bool => $get('message_content_type') === 'template'
+                                && static::selectedTemplate($get)?->header_format !== null
+                                && $get('template_header_source') === 'url')
+                            ->helperText('Link HTTPS pubblico e diretto al file, senza login. Un file su localhost non è raggiungibile da Kapso.'),
+
+                        TextInput::make('template_header_url_filename')
+                            ->label('Nome del documento')
+                            ->maxLength(255)
+                            ->visible(fn (Get $get): bool => $get('message_content_type') === 'template'
+                                && static::selectedTemplate($get)?->header_format === TemplateHeaderFormat::Document
+                                && $get('template_header_source') === 'url')
+                            ->helperText('Facoltativo per i documenti: se vuoto viene ricavato dall’URL.'),
+
                         Placeholder::make('anteprima')
                             ->label('Testo che verrà inviato')
                             ->content(fn (Get $get): string => static::previewFor($get))
                             ->visible(fn (Get $get): bool => $get('message_content_type') === 'template'),
 
                         ...static::valueFields(),
+                        ...static::buttonValueFields(),
 
                         Toggle::make('schedule_send')
                             ->label('Invia in un secondo momento')
@@ -129,16 +189,20 @@ class ContactsTable
     {
         $template = null;
         $values = [];
+        $buttonParameters = [];
 
         // Se il tipo di contenuto del messaggio è un template, recupera il template approvato e i valori associati.
         if ($data['message_content_type'] === 'template') {
             $template = Template::approved()->findOrFail($data['template_id']);
             $values = static::valuesFrom($data, $template);
+            $buttonParameters = static::buttonValuesFrom($data, $template);
         }
 
         try {
             // Prova a caricare l'allegato personalizzato se presente.
-            $attachment = static::uploadCustomAttachment($data, $contacts, $template, $kapso);
+            $attachment = $template === null
+                ? static::uploadCustomAttachment($data, $contacts, $template, $kapso)
+                : static::templateHeaderForSend($data, $contacts, $template);
         } catch (KapsoException $exception) {
             Notification::make()
                 ->title('Allegato non caricato')
@@ -155,7 +219,7 @@ class ContactsTable
             : Carbon::parse($data['scheduled_at']);
 
         // Prepara i messaggi per l'invio, tenendo conto della data e ora programmata.
-        $counts = static::prepareMessages($contacts, $data, $template, $values, $attachment, $scheduledAt);
+        $counts = static::prepareMessages($contacts, $data, $template, $values, $attachment, $buttonParameters, $scheduledAt);
         $title = $scheduledAt === null
             ? "{$counts['prepared']} messaggi in coda"
             : "{$counts['prepared']} messaggi programmati";
@@ -201,6 +265,104 @@ class ContactsTable
         }
     }
 
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array{path?: string, url?: string, type: string, filename: string}|null
+     *
+     * @throws KapsoException
+     */
+    protected static function templateHeaderForSend(array $data, Collection $contacts, Template $template): ?array
+    {
+        $format = $template->header_format;
+
+        if ($format === null || ! $contacts->contains(fn (Contact $contact): bool => $contact->whatsAppNumber() !== null)) {
+            return null;
+        }
+
+        $source = $data['template_header_source'] ?? 'file';
+        $overridePath = $data['template_header_media_path'] ?? null;
+        $overrideUrl = trim((string) ($data['template_header_media_url'] ?? ''));
+
+        if ($source === 'url') {
+            if (filter_var($overrideUrl, FILTER_VALIDATE_URL) === false || ! str_starts_with(strtolower($overrideUrl), 'https://')) {
+                throw new KapsoException('Inserisci un URL HTTPS pubblico e diretto al file header.');
+            }
+
+            $filename = trim((string) ($data['template_header_url_filename'] ?? ''));
+            $filename = $filename !== '' ? $filename : basename(rawurldecode((string) parse_url($overrideUrl, PHP_URL_PATH)));
+            $filename = $filename !== '' ? $filename : 'documento';
+
+            $template->forceFill([
+                'header_send_media_path' => null,
+                'header_send_media_url' => $overrideUrl,
+                'header_send_media_name' => $filename,
+            ])->saveQuietly();
+
+            return [
+                'url' => $overrideUrl,
+                'type' => $format->mediaType(),
+                'filename' => $filename,
+            ];
+        }
+
+        $hasOverridePath = is_string($overridePath) && filled($overridePath);
+        $path = $hasOverridePath
+            ? $overridePath
+            : ($template->header_send_media_path ?: $template->header_media_path);
+
+        if (! is_string($path) || blank($path)) {
+            $defaultUrl = $template->header_send_media_url ?: $template->header_media_url;
+
+            if (is_string($defaultUrl) && filled($defaultUrl)) {
+                if (filter_var($defaultUrl, FILTER_VALIDATE_URL) === false || ! str_starts_with(strtolower($defaultUrl), 'https://')) {
+                    throw new KapsoException('Il file URL predefinito del template non è un link HTTPS valido. Aggiorna il file del template.');
+                }
+
+                $filename = $template->header_send_media_name ?: $template->header_media_name;
+                $filename = $filename ?: basename(rawurldecode((string) parse_url($defaultUrl, PHP_URL_PATH)));
+
+                return [
+                    'url' => $defaultUrl,
+                    'type' => $format->mediaType(),
+                    'filename' => $filename ?: 'documento',
+                ];
+            }
+
+            throw new KapsoException('Questo template richiede un file header. Seleziona un file oppure inserisci un URL HTTPS.');
+        }
+
+        $disk = Storage::disk('local');
+
+        if (! $disk->exists($path)) {
+            throw new KapsoException('Il file header predefinito non è più disponibile. Caricane uno nuovo per l’invio.');
+        }
+
+        $mimeType = $disk->mimeType($path);
+        $detectedFormat = is_string($mimeType) ? TemplateHeaderFormat::fromMimeType($mimeType) : null;
+
+        if ($detectedFormat !== $format) {
+            throw new KapsoException('Il file scelto non corrisponde al formato header richiesto dal template.');
+        }
+
+        $filename = filled($data['template_header_media_name'] ?? null)
+            ? basename((string) $data['template_header_media_name'])
+            : basename((string) ($template->header_send_media_name ?: $template->header_media_name ?: $path));
+
+        if ($hasOverridePath) {
+            $template->forceFill([
+                'header_send_media_path' => $path,
+                'header_send_media_url' => null,
+                'header_send_media_name' => $filename,
+            ])->saveQuietly();
+        }
+
+        return [
+            'path' => $path,
+            'type' => $format->mediaType(),
+            'filename' => $filename,
+        ];
+    }
+
     // Costruisce i messaggi da inviare per ciascun contatto, tenendo conto del template, dei valori e della data e ora programmata.
     // prepareCustomMessage: quando non è selezionato alcun template
     // prepareMessage: quando è selezionato un template
@@ -210,6 +372,7 @@ class ContactsTable
         ?Template $template,
         array $values,
         ?array $attachment,
+        array $buttonParameters,
         ?Carbon $scheduledAt,
     ): array {
         $prepared = 0;
@@ -224,7 +387,16 @@ class ContactsTable
                     mediaType: $attachment['type'] ?? null,
                     mediaFilename: $attachment['filename'] ?? null,
                 )
-                : $contact->prepareMessage($template, $values, $scheduledAt);
+                : $contact->prepareMessage(
+                    template: $template,
+                    values: $values,
+                    scheduledAt: $scheduledAt,
+                    headerMediaPath: $attachment['path'] ?? null,
+                    headerMediaUrl: $attachment['url'] ?? null,
+                    headerMediaType: $attachment['type'] ?? null,
+                    headerMediaFilename: $attachment['filename'] ?? null,
+                    buttonParameters: $buttonParameters,
+                );
 
             if ($message === null) {
                 $skipped++;
@@ -268,6 +440,28 @@ class ContactsTable
         }
 
         return $fields;
+    }
+
+    /** @return array<int, TextInput> */
+    protected static function buttonValueFields(): array
+    {
+        $fields = [];
+
+        for ($index = 0; $index < 10; $index++) {
+            $buttonIndex = $index;
+            $fields[] = TextInput::make('url_button_'.$buttonIndex)
+                ->label('Valore per il link dinamico '.($buttonIndex + 1))
+                ->maxLength(255)
+                ->required(fn (Get $get): bool => $get('message_content_type') === 'template' && static::hasDynamicUrlButton($get, $buttonIndex))
+                ->visible(fn (Get $get): bool => $get('message_content_type') === 'template' && static::hasDynamicUrlButton($get, $buttonIndex));
+        }
+
+        return $fields;
+    }
+
+    protected static function hasDynamicUrlButton(Get $get, int $index): bool
+    {
+        return array_key_exists($index, static::selectedTemplate($get)?->dynamicUrlButtons() ?? []);
     }
 
     /**
@@ -319,6 +513,21 @@ class ContactsTable
 
         foreach ($template->placeholders() as $position => $number) {
             $values[] = (string) ($data['value_'.($position + 1)] ?? '');
+        }
+
+        return $values;
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array<int, string>
+     */
+    protected static function buttonValuesFrom(array $data, Template $template): array
+    {
+        $values = [];
+
+        foreach ($template->dynamicUrlButtons() as $index => $button) {
+            $values[$index] = (string) ($data['url_button_'.$index] ?? '');
         }
 
         return $values;

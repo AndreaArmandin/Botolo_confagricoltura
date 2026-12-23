@@ -11,6 +11,8 @@
 /storage/pail
 /vendor
 .env
+/.env_local
+/.env.local
 .env.backup
 .env.production
 .phpactor.json
